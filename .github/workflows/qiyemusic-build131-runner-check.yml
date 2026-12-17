@@ -1,0 +1,19 @@
+name: QiyeMusic Build 131 - runner check
+on:
+  push:
+    branches: [qiyemusic-build131-ci]
+    paths: ['.github/workflows/qiyemusic-build131-runner-check.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-26-intel
+    timeout-minutes: 5
+    steps:
+      - run: sw_vers && uname -m && xcodebuild -version && swift --version
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: uname -a
