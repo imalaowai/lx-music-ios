@@ -1,0 +1,91 @@
+name: iOS mobile playback build ci146a
+on:
+  push:
+    branches: [qiyemusic-143-lx-mobile]
+    paths: ['.github/workflows/ci146a.yml']
+permissions:
+  contents: read
+jobs:
+  ios:
+    runs-on: macos-26-intel
+    timeout-minutes: 35
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Prepare protected build
+        run: |
+          umask 077
+          cat > envelope.cjs <<'JS'
+          const crypto=require('node:crypto'),fs=require('node:fs')
+          const [op,keyfile,input,out]=process.argv.slice(2)
+          if(op==='init'){
+           const keys=crypto.generateKeyPairSync('rsa',{modulusLength:3072})
+           fs.writeFileSync(keyfile,keys.privateKey.export({type:'pkcs8',format:'pem'}),{mode:0o600,flag:'wx'})
+           fs.writeFileSync(input,keys.publicKey.export({type:'spki',format:'pem'}))
+          }else{
+           const flags={key:fs.readFileSync(keyfile),oaepHash:'sha256',padding:crypto.constants.RSA_PKCS1_OAEP_PADDING}
+           const data=fs.readFileSync(input)
+           if(op==='encrypt'){
+           const key=crypto.randomBytes(32),iv=crypto.randomBytes(12),cipher=crypto.createCipheriv('aes-256-gcm',key,iv)
+           const encrypted=Buffer.concat([cipher.update(data),cipher.final()])
+           fs.writeFileSync(out,Buffer.concat([crypto.publicEncrypt(flags,key),iv,cipher.getAuthTag(),encrypted]))
+           }else if(op==='decrypt'){
+           const key=crypto.privateDecrypt(flags,data.subarray(0,384))
+           const decipher=crypto.createDecipheriv('aes-256-gcm',key,data.subarray(384,396))
+           decipher.setAuthTag(data.subarray(396,412))
+           fs.writeFileSync(out,Buffer.concat([decipher.update(data.subarray(412)),decipher.final()]))
+           }else throw Error('command')
+          }
+          JS
+          cat > result.pub <<'END'
+          -----BEGIN PUBLIC KEY-----
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA3USOYE0dLuEDgKfpPwQe
+          glfAgho3epChcrXkeZ4/qgySHb+KddLsM7QtMYmpTfVS4j0VAqPpGi+5ywQKOfAI
+          1vMG7UrbZBj8y0WCcyMsf57qAqq6U5DSCUQQuM/ynEnmmf6n5NvQdP4dOLfYfPBJ
+          cupqK5Iv1u64ADYrMKBg/yGubnM71Kd6VLngQl/RJ1Ryi8WCwHbqk10VlxDzJryO
+          /YTnC7zP9S9gTKaKQot61DHlK6RM7RYFSIEbastIHDjK0Jt0fUmtakGpioWODHfC
+          0rYlpzk3Dku8vjtpQDfJM0fIyJ7A2ZmhEaI4rSwlWf3OtVd851eKiCt0nsEVj2i6
+          Kqgq6pnNKlpmHcgxeAx8ULN/CJYizXg5gDtcag+wd4GE5kqCGr8kdMfNvXUozb4q
+          Yi2OaYaQgBsMrNfWAp2kLC8N1lPXXyanil4/yAYquRCbRi4c4QVY03lDYXDPc9bm
+          ko4+/i3qf7pp6JW34H1VGYP3pe1+SebyPDmEj1vL0aqDAgMBAAE=
+          -----END PUBLIC KEY-----
+          END
+          node envelope.cjs init session.key session.pub
+      - uses: actions/upload-artifact@v4
+        with:
+          name: receiver
+          path: session.pub
+          retention-days: 1
+      - name: Receive encrypted source archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for part in 0 1 2; do
+          for i in {1..90}; do
+            if gh api "repos/$GITHUB_REPOSITORY/contents/ci146a/source$part?ref=$GITHUB_REF_NAME" -H 'Accept: application/vnd.github.raw+json' > chunk 2>/dev/null; then break; fi
+            sleep 10
+          done
+          cat chunk >> source.b64
+          done
+          base64 -D -i source.b64 -o input.enc
+          node envelope.cjs decrypt session.key input.enc in.zip
+          rm session.key
+          echo "5b9c84ca806a0fd6b3edd5bec3c5e97bdaa90f34a5fef484cc6928948d01109d  in.zip" | shasum -a 256 -c -
+          unzip -q in.zip -d native
+      - name: Compile arm64 and test music source restoration
+        run: |
+          mkdir products
+          (bash native/Build146/build-native.sh > products/native.log 2>&1 && cp native/build/own-ui/LXFullCarPlay.dylib native/build/native-loads.txt products/) &
+          nat=$!
+          (cd native && xcrun swiftc -swift-version 5 -D LX_OWN_UI_TESTING NativeCompanion/Sources/{Core,LocalEngine,SourceStore,API,SourceSync}.swift Build146/test-source.swift -o "$RUNNER_TEMP/recovery" && "$RUNNER_TEMP/recovery" && cp recovery.json ../products/) > products/recovery.log 2>&1 || echo "Check integration result"
+          wait $nat || echo "Check native output"
+          zip -qr outputs.zip products
+          node envelope.cjs encrypt result.pub outputs.zip outputs.enc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: products
+          path: outputs.enc
+          retention-days: 2
+      - name: Validate outputs
+        run: test -s products/LXFullCarPlay.dylib && test -s products/recovery.json
