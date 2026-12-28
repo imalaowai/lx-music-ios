@@ -1,0 +1,11 @@
+name: Verify iOS compiler
+on:
+  push:
+    branches: [qiyemusic-143-lx-mobile]
+    paths: ['.github/workflows/lx143-mac.yml']
+permissions: {}
+jobs:
+  check:
+    runs-on: macos-26
+    steps:
+      - run: xcrun swiftc --version
