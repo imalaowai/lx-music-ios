@@ -1,0 +1,102 @@
+name: iOS mobile playback build d
+on:
+  push:
+    branches: [qiyemusic-143-lx-mobile]
+    paths: ['.github/workflows/ci143d.yml']
+permissions:
+  contents: read
+jobs:
+  ios:
+    runs-on: macos-26-intel
+    timeout-minutes: 35
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Prepare protected build
+        run: |
+          umask 077
+          cat > envelope.cjs <<'JS'
+          const crypto=require('node:crypto'),fs=require('node:fs')
+          const [op,keyfile,input,out]=process.argv.slice(2)
+          if(op==='init'){
+           const keys=crypto.generateKeyPairSync('rsa',{modulusLength:3072})
+           fs.writeFileSync(keyfile,keys.privateKey.export({type:'pkcs8',format:'pem'}),{mode:0o600,flag:'wx'})
+           fs.writeFileSync(input,keys.publicKey.export({type:'spki',format:'pem'}))
+          }else{
+           const flags={key:fs.readFileSync(keyfile),oaepHash:'sha256',padding:crypto.constants.RSA_PKCS1_OAEP_PADDING}
+           const data=fs.readFileSync(input)
+           if(op==='encrypt'){
+           const key=crypto.randomBytes(32),iv=crypto.randomBytes(12),cipher=crypto.createCipheriv('aes-256-gcm',key,iv)
+           const encrypted=Buffer.concat([cipher.update(data),cipher.final()])
+           fs.writeFileSync(out,Buffer.concat([crypto.publicEncrypt(flags,key),iv,cipher.getAuthTag(),encrypted]))
+           }else if(op==='decrypt'){
+           const key=crypto.privateDecrypt(flags,data.subarray(0,384))
+           const decipher=crypto.createDecipheriv('aes-256-gcm',key,data.subarray(384,396))
+           decipher.setAuthTag(data.subarray(396,412))
+           fs.writeFileSync(out,Buffer.concat([decipher.update(data.subarray(412)),decipher.final()]))
+           }else throw Error('command')
+          }
+          JS
+          cat > result.pub <<'END'
+          -----BEGIN PUBLIC KEY-----
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAuVJu1os5Rd2FrR3BGf1/
+          M9hGPMJHfZTISffTiBru0WVLOOlzSryG8Q/DIbJsF70zkcVOcGrBMTFPCEauSZAa
+          LwMext+it2VDnQZe3cSqsXMHvCtSTgGT+mbMOB+O+D41w2Od/FvdMjrrR47TeLLD
+          +javI/L5wuDxNan/h0mX+EynOYrJEijad3XXMJvv8IUZYuJCwFoIjDXu0SdKqtE1
+          ziHl7l+XRY4spMkse6kQKwDSrmzZfUS7apJf7JRXNkjE2iTV/PDEel+8Zo1U8+XX
+          tzxIbQ95xfDN/3vxLCgos7x0WqCLhA4IcwbTq9aJ21NEQ8M+GN6XMRZLbNyE2TJr
+          TWWETQ5TikkYMxQe1b62irkHQp/7jziQgHxxePqNIgIotNWVIAyGd/8k4J+370Gk
+          ZpgaJSs6d4zYkCNS1NSPoR6hxfyD9xqY0IqElCFOLUNMse/uv5Qd55Txa/CjbTVK
+          oS63ORnI6XFw5JhUapJAsJkao3XrHSEq292CSERUPlEnAgMBAAE=
+          -----END PUBLIC KEY-----
+          END
+          node envelope.cjs init session.key session.pub
+      - uses: actions/upload-artifact@v4
+        with:
+          name: receiver
+          path: session.pub
+          retention-days: 1
+      - name: Receive encrypted source archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in {1..90}; do
+            if gh api "repos/$GITHUB_REPOSITORY/contents/ci143d/source?ref=$GITHUB_REF_NAME" -H 'Accept: application/vnd.github.raw+json' > source.b64 2>/dev/null; then break; fi
+            sleep 10
+          done
+          base64 -D -i source.b64 -o input.enc
+          node envelope.cjs decrypt session.key input.enc in.zip
+          rm session.key
+          echo "8909c107e796229e92bacdca96656d6ab36616b415d62e47f551ea379f354791  in.zip" | shasum -a 256 -c -
+          unzip -q in.zip
+          unzip -q nat.zip -d native
+          unzip -q js.zip -d js
+      - name: Build iOS playback components
+        run: |
+          mkdir products
+          (bash native/Build143/build-native.sh > products/native.log 2>&1 && cp native/build/own-ui/LXFullCarPlay.dylib native/build/native-loads.txt products/) &
+          nat=$!
+          (bash js/Build143/build-js.sh > products/js.log 2>&1 && cp js/build/own-ui/main.jsbundle products/ && cp -R js/build/own-ui/assets products/) &
+          bundle=$!
+          wait $bundle || echo "Check Metro output"
+          cp products/js.log .
+          zip -qr metro.zip js.log
+          node envelope.cjs encrypt result.pub metro.zip metro.enc
+          wait $nat || echo "Native build failed"
+          zip -qr outputs.zip products
+          node envelope.cjs encrypt result.pub outputs.zip outputs.enc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: products
+          path: outputs.enc
+          retention-days: 2
+      - name: Validate binaries
+        run: test -s products/LXFullCarPlay.dylib && test -s products/main.jsbundle
+      - name: Test room playback
+        run: |
+          cd native/NativeCompanion
+          xcrun swiftc -swift-version 5 -D LX_OWN_UI -D ROOM_FIXTURE Sources/Core.swift Sources/RoomSafety.swift Sources/Room.swift Tests/room-recovery.swift -o "$RUNNER_TEMP/room" >room.log 2>&1
+          "$RUNNER_TEMP/room" >>room.log 2>&1
+      - name: Test CarPlay and Now Playing
+        run: bash native/OwnUI/scripts/check-carplay.sh > car.log 2>&1
